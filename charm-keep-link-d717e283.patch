@@ -1,0 +1,206 @@
+diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
+--- a/esp32/components/muse/Kconfig
++++ b/esp32/components/muse/Kconfig
+@@ -728,6 +728,18 @@
+         help
+             Used only with the I2S mic option; -1 leaves it unconnected.
+ 
++    config MUSE_KEEP_LINK_ON_BATTERY
++        bool "Keep Wi-Fi and Muse connected with the screen off on battery"
++        depends on MUSE_ENABLED && !MUSE_GADGET_BLE_STANDALONE
++        default n
++        help
++            Skip the automatic Wi-Fi disconnect after two minutes of low
++            power. The screen, audio and CPU may still rest and Wi-Fi modem
++            sleep remains enabled. This keeps the existing Link session
++            eligible to stay connected, at the cost of more battery drain.
++            Manual Wi-Fi off, shutdown and the wired >nap diagnostic are
++            unchanged. Off by default.
++
+     config MUSE_STATIC_BUFFERS_IN_PSRAM
+         bool "Keep the avatar's and audio's static buffers in PSRAM"
+         depends on MUSE_ENABLED && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+diff --git a/esp32/components/muse/muse_input.c b/esp32/components/muse/muse_input.c
+--- a/esp32/components/muse/muse_input.c
++++ b/esp32/components/muse/muse_input.c
+@@ -1230,8 +1230,13 @@
+         s_nap_now = false;
+         muse_state_set_as_if_battery(false);
+     }
+-    bool nap = paused && !muse_voice_notes_waiting()
+-               && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
++    bool timed_nap = s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS);
++#if CONFIG_MUSE_KEEP_LINK_ON_BATTERY
++    /* Keep the existing Wi-Fi/Link session while the screen, CPU and codecs
++     * rest. A wired >nap still deliberately exercises the disconnect path. */
++    timed_nap = false;
++#endif
++    bool nap = paused && !muse_voice_notes_waiting() && (s_nap_now || timed_nap);
+     if (nap != napping) {
+         napping = nap;
+         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
+diff --git a/esp32/tools/muse/board.sh b/esp32/tools/muse/board.sh
+--- a/esp32/tools/muse/board.sh
++++ b/esp32/tools/muse/board.sh
+@@ -34,6 +34,8 @@
+ # MUSE_POWER_TEST=1 adds the board's diagnostic overlay and a -power-test suffix.
+ # MUSE_APPS=1 adds devices/sdkconfig.muse-apps (WebAssembly apps: app.run) in
+ # build-muse-<profile>-apps/.
++# MUSE_KEEP_LINK=1 skips the automatic Wi-Fi nap (Wi-Fi UI boards) in
++# build-muse-<profile>-keep-link/, after any -apps suffix.
+ # MUSE_CJK=1 adds devices/sdkconfig.muse-cjk (Chinese, Japanese and Korean
+ # captions) in build-muse-<profile>-cjk/.
+ # MUSE_MIRROR=1 adds the cable mirror in build-muse-<profile>-mirror/.
+@@ -181,6 +183,9 @@
+ if [ -n "${MUSE_APPS:-}" ]; then
+     B=$B-apps; defaults="$defaults;devices/sdkconfig.muse-apps"
+ fi
++if [ -n "${MUSE_KEEP_LINK:-}" ]; then
++    B=$B-keep-link; defaults="$defaults;devices/sdkconfig.muse-keep-link"
++fi
+ if [ -n "${MUSE_CJK:-}" ]; then
+     B=$B-cjk; defaults="$defaults;devices/sdkconfig.muse-cjk"
+ fi
+diff --git a/esp32/devices/sdkconfig.muse-keep-link b/esp32/devices/sdkconfig.muse-keep-link
+new file mode 100644
+--- /dev/null
++++ b/esp32/devices/sdkconfig.muse-keep-link
+@@ -0,0 +1,3 @@
++# Optional battery-connected profile; leave CPU and Wi-Fi modem sleep policies
++# unchanged. Load after the board overlay, with any other feature overlays.
++CONFIG_MUSE_KEEP_LINK_ON_BATTERY=y
+diff --git a/esp32/tools/muse/avatar.py b/esp32/tools/muse/avatar.py
+--- a/esp32/tools/muse/avatar.py
++++ b/esp32/tools/muse/avatar.py
+@@ -529,7 +529,8 @@
+ # board.sh's build options, in the order it adds their build directory suffixes. Keep it in step with
+ # board.sh: test_profile_env_follows_board_sh runs board.sh's own code to check it.
+ PROFILE_ENV = (("MUSE_VIDEO", "-video"), ("MUSE_CAMERA", "-camera"), ("MUSE_WAKEWORD", "-wakeword"),
+-               ("MUSE_HID", "-hid"), ("MUSE_APPS", "-apps"), ("MUSE_CJK", "-cjk"), ("MUSE_MIRROR", "-mirror"),
++               ("MUSE_HID", "-hid"), ("MUSE_APPS", "-apps"), ("MUSE_KEEP_LINK", "-keep-link"),
++               ("MUSE_CJK", "-cjk"), ("MUSE_MIRROR", "-mirror"),
+                ("MUSE_BENCH", "-bench"), ("MUSE_POWER_TEST", "-power-test"))
+ 
+ 
+diff --git a/esp32/tests/muse_ptt_input_harness.c b/esp32/tests/muse_ptt_input_harness.c
+--- a/esp32/tests/muse_ptt_input_harness.c
++++ b/esp32/tests/muse_ptt_input_harness.c
+@@ -144,8 +144,10 @@
+ const char *muse_voice_where(uint32_t *ms) { if (ms) *ms = 0; return "idle"; }
+ bool muse_link_confirm_dismiss(void) { return false; }
+ void muse_touch_poll(void) {}
+-bool muse_voice_notes_waiting(void) { return false; }
+-void muse_wifi_nap(bool nap) { (void)nap; }
++static bool notes_waiting, wifi_napped;
++static int wifi_nap_changes;
++bool muse_voice_notes_waiting(void) { return notes_waiting; }
++void muse_wifi_nap(bool nap) { wifi_napped=nap; ++wifi_nap_changes; }
+ /* An aux board with a poll: no key of its own down (the bench's are the only presses). */
+ static unsigned no_keys(void) { return 0; }
+ static const muse_board_t aux_board={.touch=true,.talk_button="yellow",.aux_button="blue",.power_off=board_off,
+@@ -446,6 +448,41 @@
+         /* Locked: "Unlock to call" on a woken screen, as a call press, and nothing asked. */
+         queue_full=false; locked=true; asleep=true;
+         assert(!muse_input_call() && queue.n==1 && keypads==1 && !asleep);
++    } else if(scenario==26) {
++        /* Time-driven nap stays stock unless opted out. An offline note vetoes
++         * both the timed nap and explicit wired >nap. A wake clears the nap.
++         * Run with CONFIG_MUSE_KEEP_LINK_ON_BATTERY both 0 and 1. */
++        const TickType_t start=1000, limit=pdMS_TO_TICKS(WIFI_NAP_MS);
++        assert(!update_wifi_nap(start,false));
++        asleep=true; s_cpu_low=true;
++        assert(!update_wifi_nap(start+limit-1,true) && wifi_nap_changes==0);
++        notes_waiting=true;
++        assert(!update_wifi_nap(start+limit,true) && wifi_nap_changes==0);
++        notes_waiting=false;
++#if CONFIG_MUSE_KEEP_LINK_ON_BATTERY
++        const bool expected=false;
++#else
++        const bool expected=true;
++#endif
++        assert(update_wifi_nap(start+limit,true)==expected);
++        assert(wifi_napped==expected && wifi_nap_changes==(int)expected);
++        assert(update_wifi_nap(start+10*limit,true)==expected);
++        assert(wifi_nap_changes==(int)expected);
++        asleep=false; s_cpu_low=false;
++        assert(!update_wifi_nap(start+10*limit+1,false));
++        assert(!wifi_napped && wifi_nap_changes==2*(int)expected);
++        /* >nap on a wired bench bypasses the timed policy, without disabling
++         * its pending-note protection. No repeated stop on subsequent polls. */
++        asleep=true; s_nap_now=true; notes_waiting=true;
++        assert(!update_wifi_nap(start+10*limit+2,true));
++        notes_waiting=false;
++        assert(update_wifi_nap(start+10*limit+3,true) && wifi_napped);
++        assert(update_wifi_nap(start+10*limit+4,true));
++        assert(wifi_nap_changes==2*(int)expected+1);
++        /* The simulated battery state ends on USB, even with the screen dark. */
++        on_battery=false;
++        assert(!update_wifi_nap(start+10*limit+5,false));
++        assert(!s_nap_now && !wifi_napped && wifi_nap_changes==2*(int)expected+2);
+     } else {
+         fprintf(stderr, "unknown input scenario %d\n", scenario);
+         return 2;
+diff --git a/esp32/tests/test_muse_keep_link.py b/esp32/tests/test_muse_keep_link.py
+new file mode 100644
+--- /dev/null
++++ b/esp32/tests/test_muse_keep_link.py
+@@ -0,0 +1,59 @@
++"""Compile the real input task with stock and connected standby policy."""
++import os
++from pathlib import Path
++import shlex
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from test_muse_ptt_ui import FAKE_HEADERS, LINK_GC, NO_PIE, ROOT, MUSE
++from host_sanitizers import sanitizer_flags
++
++
++class KeepLink(unittest.TestCase):
++    def test_wifi_nap_enabled_and_disabled(self):
++        for enabled in (0, 1):
++            with self.subTest(keep_link=enabled), tempfile.TemporaryDirectory() as tmp:
++                stage = Path(tmp)
++                for path in MUSE.glob('*.h'):
++                    shutil.copyfile(path, stage / path.name)
++                shutil.copyfile(MUSE / 'muse_input.c', stage / 'muse_input.c')
++                shutil.copyfile(ROOT / 'tests/muse_ptt_ui_fakes.h', stage / 'muse_ptt_ui_fakes.h')
++                for name in FAKE_HEADERS:
++                    path = stage / name
++                    path.parent.mkdir(parents=True, exist_ok=True)
++                    path.write_text('#include "muse_ptt_ui_fakes.h"\n')
++                (stage / 'sdkconfig.h').write_text(
++                    '#pragma once\n'
++                    '#define CONFIG_MUSE_BOARD_WAVESHARE_S3_175C 1\n'
++                    '#define CONFIG_MUSE_BOARD_M5STACK_STOPWATCH 0\n'
++                    '#define CONFIG_MUSE_REALTIME_VOICE 0\n'
++                    '#define CONFIG_MUSE_VOICE_SESSION 1\n'
++                    '#define CONFIG_MUSE_DEFAULT_VOLUME 20\n'
++                    f'#define CONFIG_MUSE_KEEP_LINK_ON_BATTERY {enabled}\n'
++                )
++                binary = stage / 'input'
++                cmd = [*shlex.split(os.environ.get('CC', 'cc')), '-std=gnu11',
++                       '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
++                       '-Wno-unused-variable', '-Wno-unused-function',
++                       '-ffunction-sections', '-fdata-sections', *LINK_GC, *NO_PIE,
++                       '-g', '-O1', *sanitizer_flags(),
++                       '-include', str(ROOT / 'tests/host_compat.h'),
++                       '-I', str(stage),
++                       str(ROOT / 'tests/muse_ptt_input_harness.c'),
++                       str(MUSE / 'muse_mic_ring.c'), str(MUSE / 'muse_charged.c'),
++                       '-lm', '-o', str(binary)]
++                built = subprocess.run(cmd, capture_output=True, text=True)
++                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
++                result = subprocess.run([str(binary), '26'], capture_output=True, text=True,
++                                        timeout=10, env={**os.environ,
++                                            'ASAN_OPTIONS': 'detect_leaks=0:abort_on_error=1',
++                                            'UBSAN_OPTIONS': 'halt_on_error=1:print_stacktrace=1'})
++                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++
++if __name__ == '__main__':
++    unittest.main()
